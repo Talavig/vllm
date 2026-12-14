@@ -2593,11 +2593,73 @@ def test_engram_thp_rejects_explicit_shared_memory():
         EngramConfig(use_thp=True, dp_shared_memory=True)
 
 
+def _engram_model(architecture: str, layers: list[int] | None) -> ModelConfig:
+    return cast(
+        ModelConfig,
+        SimpleNamespace(
+            architecture=architecture,
+            hf_text_config=SimpleNamespace(
+                ple_layer_ids=layers, engram_layer_ids=layers
+            ),
+        ),
+    )
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "architecture,layers,device,os_name,error",
+    [
+        ("DeepseekV41ForCausalLM", [1], "cpu", "linux", "Linux and CUDA"),
+        ("DeepseekV41ForCausalLM", [1], "rocm", "linux", "Linux and CUDA"),
+        ("DeepseekV41ForCausalLM", [1], "xpu", "linux", "Linux and CUDA"),
+        ("DeepseekV41ForCausalLM", [1], "cuda", "darwin", "Linux and CUDA"),
+        ("DeepseekV41ForCausalLM", [], "cuda", "linux", "non-empty n-gram layer ids"),
+        ("HYV4FlashForCausalLM", [1], "cuda", "linux", "DeepSeek V4.1"),
+        ("HYV4FlashVLForConditionalGeneration", [1], "cuda", "linux", "DeepSeek V4.1"),
+        ("Qwen4ExpForCausalLM", [1], "cuda", "linux", "DeepSeek V4.1"),
+        ("Qwen4ExpForConditionalGeneration", [1], "cuda", "linux", "DeepSeek V4.1"),
+    ],
+)
+def test_engram_hugetlb_rejects_unsupported_model_or_platform(
+    monkeypatch, architecture, layers, device, os_name, error
+):
+    monkeypatch.setattr(sys, "platform", os_name)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: device == "cuda")
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: device == "xpu")
+    monkeypatch.setattr(
+        current_platform, "is_cuda_alike", lambda: device in ("cuda", "rocm")
+    )
+    config = EngramConfig(host_memory_backend="hugetlb", hugetlb_page_size="2MB")
+    with pytest.raises(ValueError, match=error):
+        config.verify_model_config(_engram_model(architecture, layers))
+
+
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("size", ["2MB", "1GB"])
-def test_engram_hugetlb_keeps_tables_private(size):
-    config = EngramConfig(host_memory_backend="hugetlb", hugetlb_page_size=size)
-    config.resolve_dp_shared_memory(ParallelConfig(data_parallel_size=2))
+def test_engram_hugetlb_keeps_tables_private(monkeypatch, size):
+    parallel = ParallelConfig(
+        tensor_parallel_size=4, data_parallel_size=2, distributed_executor_backend="mp"
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    resolved = cast(
+        VllmConfig,
+        SimpleNamespace(
+            model_config=_engram_model("DeepseekV41ForCausalLM", [1]),
+            speculative_config=None,
+            parallel_config=parallel,
+            engram_config=EngramConfig(
+                cpu_offload=True, host_memory_backend="hugetlb", hugetlb_page_size=size
+            ),
+        ),
+    )
+    VllmConfig._resolve_and_verify_engram_config(resolved)
+    config = resolved.engram_config
+    assert config is not None
+    assert config.host_memory_backend == "hugetlb"
+    assert config.hugetlb_page_size == size
+    assert config.cpu_offload is True
+    assert config.get_parallel_size(parallel) == 4
     assert config.dp_shared_memory is False
     assert not config.use_thp
 
@@ -2605,8 +2667,25 @@ def test_engram_hugetlb_keeps_tables_private(size):
 @pytest.mark.skip_global_cleanup
 def test_engram_thp_backend_matches_legacy_option():
     config = EngramConfig(host_memory_backend="thp")
+    legacy = EngramConfig(use_thp=True)
     assert config.use_thp
-    assert config.compile_factors() == EngramConfig(use_thp=True).compile_factors()
+    assert config.compile_factors() == legacy.compile_factors()
+    assert hash_config(config) == hash_config(legacy)
+
+    model = _engram_model("DeepseekV41ForCausalLM", [1])
+    parallel = ParallelConfig(data_parallel_size=2)
+    for option in (config, legacy):
+        option.verify_model_config(model)
+        option.resolve_dp_shared_memory(parallel, model)
+        assert option.dp_shared_memory is False
+
+
+@pytest.mark.skip_global_cleanup
+def test_engram_legacy_thp_supports_qwen():
+    model = _engram_model("Qwen4ExpForCausalLM", [1])
+    EngramConfig(use_thp=True).verify_model_config(model)
+    with pytest.raises(ValueError, match="DeepSeek V4.1"):
+        EngramConfig(host_memory_backend="thp").verify_model_config(model)
 
 
 @pytest.mark.skip_global_cleanup
@@ -2833,31 +2912,10 @@ def test_engram_model_support(
     monkeypatch.setattr(
         current_platform, "is_cuda_alike", lambda: platform in ("cuda", "rocm")
     )
-    model = (
-        cast(
-            ModelConfig,
-            SimpleNamespace(
-                architecture=architecture,
-                hf_text_config=SimpleNamespace(
-                    ple_layer_ids=ple_layers, engram_layer_ids=ple_layers
-                ),
-            ),
-        )
-        if architecture is not None
-        else None
-    )
+    model = _engram_model(architecture, ple_layers) if architecture else None
     config = EngramConfig(cpu_offload=False, embedding_across_dp=False)
     if supported:
         config.verify_model_config(model)
-        huge = EngramConfig(host_memory_backend="hugetlb", hugetlb_page_size="2MB")
-        if architecture != "DeepseekV41ForCausalLM":
-            with pytest.raises(ValueError, match="DeepSeek V4.1"):
-                huge.verify_model_config(model)
-        elif platform != "cuda" or sys.platform != "linux":
-            with pytest.raises(ValueError, match="Linux and CUDA"):
-                huge.verify_model_config(model)
-        else:
-            huge.verify_model_config(model)
     else:
         with pytest.raises(ValueError, match="requires a model with supported Engram"):
             config.verify_model_config(model)
@@ -3019,6 +3077,8 @@ def test_engram_hash_tracks_execution_options():
         EngramConfig(cpu_offload=True, dp_shared_memory=True),
         EngramConfig(disk_offload=True),
         EngramConfig(host_memory_backend="hugetlb", hugetlb_page_size="1GB"),
+        EngramConfig(host_memory_backend="hugetlb", hugetlb_page_size="2MB"),
+        EngramConfig(host_memory_backend="thp"),
     ]
     assert len({hash_config(config) for config in configs}) == len(configs)
 

@@ -2,16 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import errno
+import gc
 import mmap
 import os
 import sys
+import weakref
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.config import EngramConfig
+from vllm.models.deepseek_v41.common import engram as engram_ops
 from vllm.models.deepseek_v41.common.engram import (
     Engram,
     EngramLayout,
@@ -88,9 +92,64 @@ def test_engram_hugetlb_registration_failure(engram_hugepage, monkeypatch):
         assert length == HUGEPAGE_SIZES[engram_hugepage]
         return 1
 
-    monkeypatch.setattr(host_memory._cudart(), "cudaHostRegister", reject)
+    runtime = host_memory._cudart()
+    unregister = Mock(return_value=0)
+    monkeypatch.setattr(runtime, "cudaHostRegister", reject)
+    monkeypatch.setattr(runtime, "cudaHostUnregister", unregister)
     with pytest.raises(RuntimeError, match="cudaHostRegister failed"):
         _allocate_hugetlb_storage(1, engram_hugepage)
+    unregister.assert_not_called()
+
+
+@pytest.mark.skip_global_cleanup
+def test_engram_unrecognized_registration_unregisters_once(monkeypatch):
+    backing = torch.empty(16, dtype=torch.uint8, device="cpu")
+    owner = backing.numpy()
+    register = Mock(return_value=0)
+    unregister = Mock(return_value=0)
+    monkeypatch.setattr(engram_ops, "register_host_range", register)
+    monkeypatch.setattr(engram_ops, "unregister_host_range", unregister)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: False)
+
+    with pytest.raises(engram_ops._HostRegistrationError, match="did not recognize"):
+        engram_ops._register_private_storage(owner, backing)
+    register.assert_called_once_with(backing.data_ptr(), backing.nbytes)
+    unregister.assert_called_once_with(backing.data_ptr())
+    owner_ref = weakref.ref(owner)
+    del owner
+    gc.collect()
+    assert owner_ref() is None
+    unregister.assert_called_once_with(backing.data_ptr())
+
+
+def _assert_hugetlb_mapping(ptr: int, page_size: int) -> None:
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            header = line.split()[0]
+            if "-" not in header:
+                continue
+            start, end = (int(addr, 16) for addr in header.split("-"))
+            if start <= ptr < end:
+                break
+        else:
+            pytest.fail(f"No mapping for {ptr:#x}")
+
+        # Adjacent allocations may share a VMA.
+        assert ptr + page_size <= end
+        fields = {}
+        for line in smaps:
+            key, _, value = line.partition(":")
+            if "-" in key:
+                break
+            fields[key] = value.split()
+            if key == "VmFlags":
+                break
+    assert "ht" in fields["VmFlags"]
+    assert int(fields["KernelPageSize"][0]) * 1024 == page_size
+    accounted = sum(
+        int(fields[key][0]) for key in ("Private_Hugetlb", "Shared_Hugetlb")
+    )
+    assert accounted * 1024 >= page_size
 
 
 @pytest.mark.parametrize("packed_fp4", [False, True])
@@ -139,6 +198,7 @@ def test_engram_hugetlb_lookup(
     assert scales.data_ptr() == weight.data_ptr() + weight.nbytes
     weight.fill_(0x44 if packed_fp4 else 2)
     scales.fill_(127)
+    _assert_hugetlb_mapping(ptr, HUGEPAGE_SIZES[engram_hugepage])
     ids = torch.tensor([[0], [16], [-1], [17]], device="cuda", dtype=torch.int32)
     out = torch.empty(4, 1, 64, device="cuda", dtype=torch.bfloat16)
     expected = torch.zeros_like(out)
