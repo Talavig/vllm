@@ -1076,6 +1076,13 @@ class ParallelEngramEmbedding(nn.Module):
         assert head_sizes and all(size > 0 for size in head_sizes)
         assert sum(head_sizes) <= num_embeddings
         assert not packed_fp4 or dim % 2 == 0
+        if hugetlb_page_size is not None and (
+            not cpu_offload or use_thp or dp_shared_memory
+        ):
+            raise ValueError(
+                "hugetlb_page_size requires cpu_offload=True, "
+                "use_thp=False and dp_shared_memory=False"
+            )
         self.packed_fp4 = packed_fp4
         self.row_bytes = dim // 2 if packed_fp4 else dim
         self.cpu_offload = cpu_offload

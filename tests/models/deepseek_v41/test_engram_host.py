@@ -3,6 +3,7 @@
 
 import errno
 import mmap
+import os
 import sys
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from vllm.config import EngramConfig
 from vllm.models.deepseek_v41.common.engram import (
     Engram,
     EngramLayout,
+    ParallelEngramEmbedding,
     _allocate_hugetlb_storage,
     _allocate_thp_storage,
 )
@@ -48,6 +50,11 @@ def test_engram_hugetlb_exhaustion_never_falls_back(monkeypatch, size, mib):
 
 @pytest.fixture(scope="module", params=["2MB", "1GB"])
 def engram_hugepage(request):
+    # Dedicated CI jobs must exercise the real allocation even on a misconfigured pod.
+    if os.environ.get("ENGRAM_REQUIRE_HUGETLB") == "1":
+        assert current_platform.is_cuda() and torch.cuda.is_available()
+        assert is_uva_available()
+        return request.param
     if (
         sys.platform != "linux"
         or not current_platform.is_cuda()
@@ -149,3 +156,22 @@ def test_engram_hugetlb_lookup(
     assert (gpu_scales[16].int() + 1).tolist() == [129, 129]
     del gpu_scales
     assert released == [(ptr, 0)]
+
+
+@pytest.mark.parametrize(
+    "cpu_offload,use_thp,dp_shared_memory",
+    [(True, True, False), (True, False, True), (False, False, False)],
+)
+def test_engram_rejects_conflicting_hugetlb_options(
+    cpu_offload, use_thp, dp_shared_memory
+):
+    with pytest.raises(ValueError, match="hugetlb_page_size requires"):
+        ParallelEngramEmbedding(
+            17,
+            64,
+            (17,),
+            cpu_offload=cpu_offload,
+            use_thp=use_thp,
+            dp_shared_memory=dp_shared_memory,
+            hugetlb_page_size="1GB",
+        )
