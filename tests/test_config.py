@@ -2593,6 +2593,43 @@ def test_engram_thp_rejects_explicit_shared_memory():
         EngramConfig(use_thp=True, dp_shared_memory=True)
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("size", ["2MB", "1GB"])
+def test_engram_hugetlb_keeps_tables_private(size):
+    config = EngramConfig(host_memory_backend="hugetlb", hugetlb_page_size=size)
+    config.resolve_dp_shared_memory(ParallelConfig(data_parallel_size=2))
+    assert config.dp_shared_memory is False
+    assert not config.use_thp
+
+
+@pytest.mark.skip_global_cleanup
+def test_engram_thp_backend_matches_legacy_option():
+    config = EngramConfig(host_memory_backend="thp")
+    assert config.use_thp
+    assert config.compile_factors() == EngramConfig(use_thp=True).compile_factors()
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"cpu_offload": False},
+        {"use_thp": True},
+        {"dp_shared_memory": True},
+        {"disk_offload": True},
+        {"peer_group_size": 2, "peer_group_store": "store"},
+        {"hugetlb_page_size": None},
+        {"hugetlb_page_size": "4KB"},
+        {"host_memory_backend": "default"},
+        {"host_memory_backend": "thp"},
+    ],
+)
+def test_engram_rejects_incompatible_hugetlb(options):
+    defaults = {"host_memory_backend": "hugetlb", "hugetlb_page_size": "1GB"}
+    with pytest.raises(ValueError, match="hugetlb"):
+        EngramConfig(**(defaults | options))
+
+
 _PEER_GROUP = {
     "cpu_offload": False,
     "peer_group_size": 4,
@@ -2812,6 +2849,15 @@ def test_engram_model_support(
     config = EngramConfig(cpu_offload=False, embedding_across_dp=False)
     if supported:
         config.verify_model_config(model)
+        huge = EngramConfig(host_memory_backend="hugetlb", hugetlb_page_size="2MB")
+        if architecture != "DeepseekV41ForCausalLM":
+            with pytest.raises(ValueError, match="DeepSeek V4.1"):
+                huge.verify_model_config(model)
+        elif platform != "cuda" or sys.platform != "linux":
+            with pytest.raises(ValueError, match="Linux and CUDA"):
+                huge.verify_model_config(model)
+        else:
+            huge.verify_model_config(model)
     else:
         with pytest.raises(ValueError, match="requires a model with supported Engram"):
             config.verify_model_config(model)
@@ -2972,6 +3018,7 @@ def test_engram_hash_tracks_execution_options():
         EngramConfig(cpu_offload=True, embedding_across_dp=True),
         EngramConfig(cpu_offload=True, dp_shared_memory=True),
         EngramConfig(disk_offload=True),
+        EngramConfig(host_memory_backend="hugetlb", hugetlb_page_size="1GB"),
     ]
     assert len({hash_config(config) for config in configs}) == len(configs)
 
